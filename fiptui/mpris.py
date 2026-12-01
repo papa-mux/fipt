@@ -70,6 +70,7 @@ class PlayerView:
     queue_pos: int = -1
     entry_id: int | None = None
     seekable: bool = True
+    art_url: str = ""                  # file:// … из обложки трека (mpris:artUrl)
 
     @classmethod
     def from_props(cls, props: dict, entries: list[dict], shuffled: bool, running: bool) -> "PlayerView":
@@ -181,6 +182,8 @@ def build_metadata(view: PlayerView) -> dict[str, Variant]:
         meta["xesam:album"] = Variant("s", view.album)
     if view.path:
         meta["xesam:url"] = Variant("s", path_to_uri(view.path))
+    if view.art_url:
+        meta["mpris:artUrl"] = Variant("s", view.art_url)
     return meta
 
 

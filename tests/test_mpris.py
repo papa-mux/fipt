@@ -123,6 +123,12 @@ class PlayerViewTests(unittest.TestCase):
         self.assertEqual(meta["xesam:album"], Variant("s", "Alb"))
         self.assertEqual(meta["xesam:url"], Variant("s", "file:///music/My%20Song%20%231.mp3"))
 
+    def test_metadata_with_cover_art(self):
+        v = view()
+        v.art_url = "file:///tmp/fipt-cover-abc.jpg"
+        self.assertEqual(M.build_metadata(v)["mpris:artUrl"], Variant("s", "file:///tmp/fipt-cover-abc.jpg"))
+        self.assertNotIn("mpris:artUrl", M.build_metadata(view()))
+
     def test_metadata_without_tags_or_duration(self):
         meta = M.build_metadata(view(duration=None, metadata=None, **{"media-title": "stream"}))
         self.assertNotIn("mpris:length", meta)

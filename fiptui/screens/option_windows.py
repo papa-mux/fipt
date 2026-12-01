@@ -22,16 +22,26 @@ _CSS = """
     border: thick $primary;
     padding: 1 2;
 }
-#win_scroll { height: auto; max-height: 70%; }
+/* Высоту области прокрутки уточняет _fit_scroll() по размеру экрана; 75vh — запасной предел. */
+#win_scroll {
+    height: auto;
+    max-height: 75vh;
+    scrollbar-size-vertical: 1;
+    scrollbar-gutter: stable;
+    padding-right: 1;      /* зазор между содержимым и полосой прокрутки */
+    margin-right: 1;       /* и между полосой и рамкой окна */
+}
 .win_label { margin-top: 1; }
-.sw_row { height: 3; }
-.sw_label { height: 3; content-align: left middle; padding-left: 1; }
+.sw_row { height: auto; min-height: 3; align: left middle; }
+.sw_label { width: 1fr; height: auto; padding-left: 1; }   /* длинные подписи переносятся, а не режутся */
 #theme_buttons { height: 3; margin-top: 1; }
 #win_status { color: $warning; height: auto; }
 #win_buttons { height: 3; margin-top: 1; }
 .win_btn { margin-right: 1; }
 """
 
+# Рамка (2) + отступы (2) + заголовок (1) + ряд кнопок с отступом (4) + запас.
+_CHROME_ROWS = 10
 
 def _pick(options: list[tuple[str, str]], wanted: str) -> str:
     values = [v for _, v in options]
@@ -55,6 +65,27 @@ class _Window(ModalScreen):
             id="win_buttons",
         )
 
+    def on_mount(self) -> None:
+        self._fit_scroll()
+        self.call_after_refresh(self._fit_scroll)     # размер экрана к этому моменту точно известен
+
+    def on_resize(self, event=None) -> None:
+        self._fit_scroll()
+
+    def _fit_scroll(self) -> None:
+        """Область прокрутки занимает всё место между заголовком и кнопками.
+
+        Так «Сохранить / Отмена» прижимаются к низу окна, а не висят посередине
+        над пустым местом, и окно не выше экрана.
+        """
+        try:
+            scroll = self.query_one("#win_scroll")
+            room = int(self.size.height * 0.92) - _CHROME_ROWS
+            if room >= 3:
+                scroll.styles.max_height = room
+        except Exception:  # noqa: BLE001 — окно могло закрыться/ещё не смонтироваться
+            pass
+
     def action_cancel(self) -> None:
         self.dismiss(None)
 
@@ -63,8 +94,10 @@ class PlaybackScreen(_Window):
     """Воспроизведение. Результат: dict настроек или None."""
 
     CSS = "PlaybackScreen { align: center middle; background: rgba(0,0,0,0.6); }" + _CSS
-    SWITCHES = ("titles_from_tags", "play_folder", "ytdl", "remember_queue", "remember_volume", "show_log", "xf86_media_keys", "mpris")
-    INTS = ("volume", "seek_step", "volume_step")
+    SWITCHES = ("titles_from_tags", "play_folder", "ytdl", "remember_queue", "remember_volume",
+                "lyrics_online", "show_quality", "show_log", "xf86_media_keys", "mpris",
+                "mpris_art", "disc_rotate", "adaptive_theme")
+    INTS = ("volume", "seek_step", "volume_step", "cover_rows", "disc_fps", "lyrics_delay")
     SELECTS = ("video", "replaygain", "terminal_vo")
 
     def __init__(self, lang: str, settings: dict):
@@ -137,7 +170,7 @@ class ThemesScreen(_Window):
             with VerticalScroll(id="win_scroll"):
                 yield Label(self._t("set_theme"), classes="win_label")
                 yield Select(opts, value=cur, allow_blank=False, id="sel_theme")
-                for key in ("layout", "icons", "seekbar", "queue_border"):
+                for key in ("layout", "icons", "seekbar", "queue_border", "cover", "cover_align"):
                     choices = [(self._t(f"opt_{key}_{v}"), v) for v in CHOICES[key]]
                     yield Label(self._t(f"set_{key}"), classes="win_label")
                     yield Select(choices, value=_pick(choices, self._s.get(key, "")), allow_blank=False,
@@ -177,7 +210,7 @@ class ThemesScreen(_Window):
             self.action_cancel()
         elif bid == "win_save":
             out: dict = {"theme": self._cur}
-            for key in ("layout", "icons", "seekbar", "queue_border"):
+            for key in ("layout", "icons", "seekbar", "queue_border", "cover", "cover_align"):
                 value = self.query_one(f"#sel_{key}", Select).value
                 if isinstance(value, str):
                     out[key] = value
@@ -230,7 +263,7 @@ class PathsScreen(_Window):
     """mpv и папки. Результат: dict или None."""
 
     CSS = "PathsScreen { align: center middle; background: rgba(0,0,0,0.6); }" + _CSS
-    FIELDS = ("mpv_path", "mpv_args", "music_dir")
+    FIELDS = ("mpv_path", "mpv_args", "music_dir", "cover_names")
 
     def __init__(self, lang: str, settings: dict):
         super().__init__(lang)
@@ -257,6 +290,6 @@ class PathsScreen(_Window):
             out: dict = {}
             for key in self.FIELDS:
                 value = self.query_one(f"#in_{key}", Input).value.strip()
-                if value or key == "mpv_args":   # аргументы могут быть пустыми
+                if value or key in ("mpv_args", "cover_names"):   # эти поля могут быть пустыми
                     out[key] = value
             self.dismiss(out)

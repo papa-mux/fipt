@@ -6,6 +6,7 @@ already own some media-key grabs.
 """
 from __future__ import annotations
 
+import os
 import select
 import threading
 from typing import Callable
@@ -37,11 +38,13 @@ class XF86MediaKeys:
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def start(self) -> bool:
+    def start(self, quiet: bool = False) -> bool:
+        """quiet=True — не сообщать об отсутствии X11 (запуск на Termux/Wayland без XWayland: это норма)."""
         if self.running:
             return True
-        if not __import__("os").environ.get("DISPLAY"):
-            self._report("XF86Audio: переменные DISPLAY нет; X11-перехват недоступен.")
+        if not os.environ.get("DISPLAY"):
+            if not quiet:
+                self._report("XF86Audio: переменной DISPLAY нет; X11-перехват недоступен.")
             return False
         self._stop.clear()
         self._thread = threading.Thread(target=self._listen, name="fipt-xf86-keys", daemon=True)

@@ -9,6 +9,13 @@
     "icons": "braille",
     "seekbar": "line",
     "queue_border": "round",
+    "cover": "halfblock",
+    "cover_align": "center",
+    "cover_rows": 0,
+    "lyrics_delay": 300,
+    "cover_names": "",
+    "lyrics_online": false,
+    "show_quality": true,
     "replaygain": "no",
     "terminal_vo": "tct",
     "ytdl": true,
@@ -21,6 +28,10 @@
     "show_log": false,
     "remember_volume": true,
     "xf86_media_keys": true,
-    "mpris": true
+    "mpris": true,
+    "mpris_art": true,
+    "disc_rotate": false,
+    "disc_fps": 12,
+    "adaptive_theme": false
   }
 }

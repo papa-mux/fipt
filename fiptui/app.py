@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 
 from rich.text import Text
 from textual import work
@@ -12,7 +13,7 @@ from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, Footer, Header, Label, OptionList, RichLog
 from textual.widgets.option_list import Option
 
-from . import media, tags, themes
+from . import cover as covers, lyrics as lyrics_mod, media, tags, themes
 from .commands import SettingsCommands
 from .i18n import tr
 from .mpv import (
@@ -37,15 +38,26 @@ from .screens import (
     ThemesScreen,
     TracksScreen,
     KeybindingsScreen,
+    ZenScreen,
 )
 from .settings import (
     CHOICES, INT_LIMITS, KEYBINDING_DEFAULTS, effective_keys, load_settings, sanitize, save_settings)
 from .iconset import get_icon
 from .mpris import MprisService, PlayerView
-from .widgets import FlatButton, IconButton, SeekBar
+from .widgets import CoverArt, FlatButton, IconButton, SeekBar
 from .xf86 import XF86MediaKeys
 
 DEFAULT_THEME_FALLBACK = "textual-dark"
+
+# Как часто сохранять очередь и громкость, пока плеер работает (Termux убивает приложение без предупреждения).
+AUTOSAVE_SECONDS = 20
+
+# Один оборот винила за столько секунд; угол интерполируется между обновлениями time-pos,
+# чтобы на паузе диск стоял, но анимация шла плавно, а не рывками по 4 раза в секунду.
+DISC_ROTATION_SECONDS = 4.0
+DISC_FPS_DEFAULT = 12
+DISC_FPS_MAX = 30      # частота служебного тика; реальные кадры режет настройка disc_fps
+DISC_TEXT_FPS_MAX = 6  # текст/ASCII идёт через Rich, а не GPU; 6 FPS — компромисс после слитых span'ов
 
 # Настройки, после изменения которых mpv надо перезапустить.
 RESTART_KEYS = {"mpv_path", "mpv_args", "ytdl"}
@@ -95,7 +107,7 @@ FOOTER_ACTIONS = {
 HIDDEN_ACTIONS = [
     "open_url", "seek(-1)", "seek(1)", "volume(1)", "volume(-1)", "mute", "cycle_repeat", "shuffle",
     "speed(-1)", "speed(1)", "speed(0)", "remove", "move(-1)", "move(1)", "clear_queue",
-    "play_terminal", "cycle_layout",
+    "play_terminal", "cycle_layout", "zen",
 ]
 
 
@@ -139,6 +151,7 @@ class FiptApp(App):
     CSS = """
     #main_layout { layout: vertical; }
     #now_box { height: auto; padding: 0 1; border: round $primary; }
+    #cover { width: 1fr; height: 8; min-height: 4; }
     #now_title { width: 1fr; height: 1; text-style: bold; }
     #now_sub { width: 1fr; height: 1; color: $text-muted; }
     #now_status { width: 1fr; height: 1; }
@@ -155,6 +168,9 @@ class FiptApp(App):
     #buttons_container { height: 3; }
     #buttons_container Button { margin-right: 1; }
     #log_box { height: 6; min-height: 3; }
+    /* Скрытие — классом: inline `widget.display = True` перебивает правила раскладки ниже
+       (например, прятание #m_cover при открытой очереди) и ломало вёрстку. */
+    #cover.-off, #m_cover.-off, #log_box.-off { display: none; }
 
     /* мобильная раскладка: .mobile / .classic показываются по классу -mobile на #main_layout */
     .mobile { display: none; }
@@ -164,6 +180,8 @@ class FiptApp(App):
     #main_layout.-mobile.-queue #queue { display: block; }
     #m_top { height: 1fr; align: center middle; padding: 0 2; }
     #main_layout.-queue #m_top { height: auto; }
+    #main_layout.-queue #m_cover { display: none; }
+    #m_cover { width: 100%; height: 1fr; min-height: 4; }
     #m_title { width: 100%; height: auto; text-align: center; text-style: bold; }
     #m_artist { width: 100%; height: auto; text-align: center; color: $text-muted; }
     #m_bottom { height: auto; padding: 0 1; }
@@ -195,6 +213,7 @@ class FiptApp(App):
         self._queue_cur = -1
         self._pending_highlight: int | None = None
         self._resume_index = 0
+        self._saved_sig: tuple | None = None
         self._quitting = False
         self._mpris = MprisService(self, on_error=self._on_mpris_error)
         self._shuffled_flag = False
@@ -202,6 +221,23 @@ class FiptApp(App):
         self.tag_names: dict[str, str] = {}      # путь -> «Исполнитель — Название» из тегов ('' = тегов нет)
         self._tag_pending: set[str] = set()
         self._icon_sig: dict[str, tuple] = {}
+        self._cover = covers.procedural("")
+        self._cover_path = ""
+        self._cover_extra: tuple[str, ...] = ()
+        self._cover_pending: set[tuple] = set()
+        self._cover_dirty = False
+        self._disc_angle = 0.0
+        self._disc_pos: float | None = None       # последнее значение time-pos от mpv
+        self._disc_clock = 0.0                    # момент его получения (monotonic)
+        self._disc_playing = False
+        self._disc_frame_time = 0.0
+        self.adaptive_accent: str | None = None
+        self._accent_key = ""
+        self._mpris_art_key = ""
+        self._mpris_art_uri = ""
+        self._lyrics = lyrics_mod.Lyrics.none()
+        self._lyrics_sig: tuple | None = None
+        self._lyrics_pending: set[tuple] = set()
         self._xf86_listener = XF86MediaKeys(self._on_xf86_action, self._on_xf86_error)
 
     # ───────────────────────── вспомогательное ─────────────────────────
@@ -273,6 +309,7 @@ class FiptApp(App):
         with Vertical(id="main_layout"):
             # ── классическая раскладка ──
             with Vertical(id="now_box", classes="classic"):
+                yield CoverArt(id="cover")
                 yield Label("", id="now_title", markup=False)
                 yield Label("", id="now_sub", markup=False)
                 yield SeekBar(id="seek")
@@ -280,8 +317,9 @@ class FiptApp(App):
             with Horizontal(id="controls", classes="classic"):
                 for cid, action, _icon, _size, _tip in CONTROLS:
                     yield IconButton(action, id=cid)
-            # ── мобильная: название и исполнитель по центру ──
+            # ── мобильная: обложка, название и исполнитель по центру ──
             with Vertical(id="m_top", classes="mobile"):
+                yield CoverArt(id="m_cover")
                 yield Label("", id="m_title", markup=False)
                 yield Label("", id="m_artist", markup=False)
             yield OptionList(id="queue")          # общая очередь (в мобильной — по клавише L)
@@ -320,6 +358,7 @@ class FiptApp(App):
         self._refresh_static_labels()
         self.query_one("#queue", OptionList).focus()
         self.set_interval(0.25, self._tick)
+        self.set_interval(1.0 / DISC_FPS_MAX, self._tick_disc)
 
         if self.settings.get("mpris", True):
             self.run_worker(self._start_mpris(quiet=True), exclusive=False)
@@ -330,7 +369,8 @@ class FiptApp(App):
         elif self.settings.get("remember_queue", True):
             await self._restore_queue()
         if self.settings.get("xf86_media_keys", True):
-            self._xf86_listener.start()
+            self._xf86_listener.start(quiet=True)
+        self.set_interval(AUTOSAVE_SECONDS, self._autosave)
 
     async def on_unmount(self) -> None:
         self._xf86_listener.stop()
@@ -339,9 +379,21 @@ class FiptApp(App):
 
     def _apply_ui_settings(self) -> None:
         try:
-            self.log_box.display = bool(self.settings.get("show_log", True))
+            self.log_box.set_class(not bool(self.settings.get("show_log", True)), "-off")
         except Exception:  # noqa: BLE001
             pass
+        cover_style = self.settings.get("cover", "halfblock")
+        for wid in ("#cover", "#m_cover"):
+            try:
+                self.query_one(wid).set_class(cover_style == "off", "-off")
+            except Exception:  # noqa: BLE001
+                pass
+        self._apply_cover_settings()
+        for wid in ("#cover", "#m_cover"):
+            try:
+                self.query_one(wid, CoverArt).refresh_image()
+            except Exception:  # noqa: BLE001
+                pass
         self._apply_layout()
         self._apply_borders()
         for wid in ("#seek", "#m_seek"):                 # стиль полосы мог смениться
@@ -358,6 +410,18 @@ class FiptApp(App):
                 widget = self.query_one(wid)
                 for name in CHOICES["queue_border"]:
                     widget.set_class(name == style, f"-b-{name}")
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _apply_cover_settings(self) -> None:
+        """Высота обложки: 0 — авто (классика 8 строк, мобильная 1fr), иначе N строк."""
+        try:
+            rows = int(self.settings.get("cover_rows", 0) or 0)
+        except (TypeError, ValueError):
+            rows = 0
+        for wid, auto in (("#cover", 8), ("#m_cover", "1fr")):
+            try:
+                self.query_one(wid).styles.height = rows if rows > 0 else auto
             except Exception:  # noqa: BLE001
                 pass
 
@@ -535,6 +599,289 @@ class FiptApp(App):
         if self._view_dirty:
             self._view_dirty = False
             self._refresh_view()
+        if self._cover_dirty:
+            self._refresh_cover_widgets()
+
+    # ───────────────────────── обложка и текст песни ─────────────────────────
+    def _current_path(self) -> str:
+        path = self.player.props.get("path")
+        return path if isinstance(path, str) and not media.is_url(path) else ""
+
+    def _cover_names(self) -> tuple[str, ...]:
+        raw = self.settings.get("cover_names", "")
+        return tuple(part.strip() for part in str(raw).split(",") if part.strip())
+
+    def _kick_cover(self, path: str) -> None:
+        style = self.settings.get("cover", "halfblock")
+        extra = self._cover_names()
+        if style == "off" or not path:
+            if self._cover_path or self._cover.source != "none":
+                self._cover = covers.Cover(key="off" if style == "off" else "idle", source="none")
+                self._cover_path = ""
+                self._cover_extra = ()
+                self._cover_dirty = True
+                self._mpris.schedule_flush()
+            return
+        if path == self._cover_path and extra == self._cover_extra:
+            return
+        pending_key = (path, extra)
+        if pending_key in self._cover_pending:
+            return
+        try:
+            if os.path.getsize(path) == 0:      # пустышка/тестовый файл — без фонового чтения
+                self._cover = covers.procedural(path)
+                self._cover_path = path
+                self._cover_extra = extra
+                self._cover_dirty = True
+                return
+        except OSError:
+            pass
+        self._cover_pending.add(pending_key)
+        self.run_worker(self._load_cover(path, extra, pending_key), exclusive=False)
+
+    async def _load_cover(self, path: str, extra: tuple[str, ...], pending_key: tuple) -> None:
+        try:
+            found = await asyncio.to_thread(covers.load, path, extra)
+        except Exception:  # noqa: BLE001 — обложка не должна ронять плеер
+            found = covers.procedural(path)
+        finally:
+            self._cover_pending.discard(pending_key)
+        if self._current_path() != path:
+            return
+        self._cover = found
+        self._cover_path = path
+        self._cover_extra = extra
+        self._cover_dirty = True
+        self._mpris.schedule_flush()          # обложка пришла позже метаданных — обновляем mpris:artUrl
+
+    def _refresh_cover_widgets(self) -> None:
+        style = self.settings.get("cover", "halfblock")
+        align = self.settings.get("cover_align", "center")
+        for wid in ("#cover", "#m_cover"):
+            try:
+                widget = self.query_one(wid, CoverArt)
+                widget.set_cover(self._cover, style, align)
+                set_rotation = getattr(widget, "set_rotation", None)
+                if set_rotation:
+                    set_rotation(self._disc_angle)
+            except Exception:  # noqa: BLE001
+                pass
+        self._apply_accent()
+        self._cover_dirty = False
+
+    def _disc_widgets(self) -> list[CoverArt]:
+        """Все виджеты обложки, которым нужен текущий угол (включая Zen)."""
+        found: list[CoverArt] = []
+        for wid in ("#cover", "#m_cover"):
+            try:
+                found.append(self.query_one(wid, CoverArt))
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            screen = self.screen
+            if isinstance(screen, ZenScreen):
+                found.append(screen.query_one("#zen_cover", CoverArt))
+        except Exception:  # noqa: BLE001
+            pass
+        return found
+
+    def _push_disc_angle(self) -> None:
+        for widget in self._disc_widgets():
+            try:
+                widget.set_rotation(self._disc_angle)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _disc_rotates(self) -> bool:
+        """Крутить ли диск. Текстовые диски тоже вращаются, но с низким FPS."""
+        style = self.settings.get("cover", "halfblock")
+        return (covers.is_disc_style(style)
+                and bool(self.settings.get("disc_rotate", False)))
+
+    def _disc_fps(self) -> int:
+        """FPS вращения: для текста/ASCII выше DISC_TEXT_FPS_MAX не поднимаем."""
+        style = self.settings.get("cover", "halfblock")
+        try:
+            fps = int(self.settings.get("disc_fps", DISC_FPS_DEFAULT))
+        except (TypeError, ValueError):
+            fps = DISC_FPS_DEFAULT
+        fps = max(1, min(DISC_FPS_MAX, fps))
+        if style in ("disc", "ascii_disc"):
+            fps = min(fps, DISC_TEXT_FPS_MAX)
+        return fps
+
+    def _sync_disc_rotation(self, playing_now: bool, paused: bool) -> None:
+        """Мгновенный угол по time-pos (используется тестами и при смене настроек)."""
+        if self._disc_rotates() and playing_now and not paused:
+            pos = self.player.props.get("time-pos")
+            if isinstance(pos, (int, float)) and not isinstance(pos, bool):
+                self._disc_angle = (float(pos) / DISC_ROTATION_SECONDS * 360.0) % 360.0
+        elif not self._disc_rotates():
+            self._disc_angle = 0.0
+        self._push_disc_angle()
+
+    def _tick_disc(self) -> None:
+        """Плавный винил: интерполируем время между редкими обновлениями time-pos."""
+        enabled = self._disc_rotates()
+        if not enabled:
+            self._disc_pos = None
+            self._disc_playing = False
+            self._disc_frame_time = 0.0
+            if self._disc_angle:
+                self._disc_angle = 0.0
+                self._push_disc_angle()
+            return
+
+        p = self.player.props
+        playing = self.player.running and not self._is_idle() and not bool(p.get("pause"))
+        if not playing:
+            self._disc_pos = None                 # на паузе/остановке угол остаётся где остановился
+            self._disc_playing = False
+            self._disc_frame_time = 0.0
+            return
+        if not self._disc_playing:                # возобновление: не прибавляем время паузы
+            self._disc_pos = None
+            self._disc_playing = True
+            self._disc_frame_time = 0.0
+
+        now = time.monotonic()
+        fps = self._disc_fps()
+        if self._disc_frame_time and now - self._disc_frame_time < 1.0 / fps:
+            return                                # дешёвый служебный тик: кадр ещё не пора
+        self._disc_frame_time = now
+        pos = p.get("time-pos")
+        if isinstance(pos, (int, float)) and not isinstance(pos, bool):
+            pos = float(pos)
+            if self._disc_pos is None or pos != self._disc_pos:
+                self._disc_clock = now            # пришли новые данные mpv — начинаем интервал заново
+            self._disc_pos = pos
+            value = pos + min(0.75, max(0.0, now - self._disc_clock))
+        else:
+            if self._disc_pos is None:
+                self._disc_pos = 0.0
+                self._disc_clock = now
+            value = self._disc_pos + min(0.75, max(0.0, now - self._disc_clock))
+        self._disc_angle = (value / DISC_ROTATION_SECONDS * 360.0) % 360.0
+        self._push_disc_angle()
+
+    def _apply_accent(self) -> None:
+        """Динамическая палитра: подсвечиваем полосу и активные иконки цветом обложки."""
+        previous = self.adaptive_accent
+        if self.settings.get("adaptive_theme", False):
+            key = getattr(self._cover, "key", "") or ""
+            if key != self._accent_key:
+                self._accent_key = key
+                self.adaptive_accent = covers.accent_color(self._cover)
+        else:
+            self._accent_key = ""
+            self.adaptive_accent = None
+        if self.adaptive_accent == previous:
+            return                                    # не дёргаем иконки/полосу без изменения цвета
+        self._view_dirty = True
+        self._icon_sig.clear()
+        for wid in ("#seek", "#m_seek"):
+            try:
+                self.query_one(wid, SeekBar).refresh()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _mpris_cover_uri(self) -> str:
+        """file:// JPEG для mpris:artUrl; экспорт один раз на обложку, без диска при выключенной настройке."""
+        if not self.settings.get("mpris_art", True) or not getattr(self._cover, "has_image", False):
+            return ""
+        key = getattr(self._cover, "key", "") or ""
+        if key != self._mpris_art_key:
+            self._mpris_art_key = key
+            self._mpris_art_uri = covers.art_uri(self._cover) or ""
+        return self._mpris_art_uri
+
+    def _kick_lyrics(self, path: str, props: dict) -> None:
+        online = bool(self.settings.get("lyrics_online", False))
+        title, artist, album = media.split_now_playing(
+            props.get("media-title") or "", props.get("metadata"))
+        duration = props.get("duration")
+        sig = (path, title, artist, album,
+               round(duration, 1) if isinstance(duration, (int, float)) else None, online)
+        if sig == self._lyrics_sig:
+            return
+        if not path and not online:
+            self._lyrics_sig = sig
+            self._lyrics = lyrics_mod.Lyrics.none()
+            return
+        try:
+            if path and os.path.getsize(path) == 0:     # пустышка/тестовый файл
+                self._lyrics_sig = sig
+                self._lyrics = lyrics_mod.Lyrics.none()
+                return
+        except OSError:
+            pass
+        if sig in self._lyrics_pending:
+            return
+        self._lyrics_sig = sig
+        self._lyrics_pending.add(sig)
+        self.run_worker(self._load_lyrics(path, title, artist, album, duration, online, sig), exclusive=False)
+
+    async def _load_lyrics(self, path: str, title: str, artist: str, album: str,
+                           duration, online: bool, sig: tuple) -> None:
+        try:
+            found = await asyncio.to_thread(
+                lyrics_mod.load, path, title, artist, album, duration, online)
+        except Exception:  # noqa: BLE001
+            found = lyrics_mod.Lyrics.none()
+        finally:
+            self._lyrics_pending.discard(sig)
+        if self._lyrics_sig == sig:
+            self._lyrics = found
+            self._view_dirty = True
+
+    def zen_state(self) -> dict:
+        """Всё, что нужно Zen-экрану на одном кадре."""
+        p = self.player.props
+        running, idle = self.player.running, self._is_idle()
+        pos, dur = p.get("time-pos"), p.get("duration")
+        title = artist = album = ""
+        if not running:
+            title = self._t("now_player_down")
+            pos = dur = None
+        elif idle:
+            title = self._t("now_stopped" if self._queue_entries() else "now_idle")
+            pos = dur = None
+        else:
+            title, artist, album = media.split_now_playing(
+                p.get("media-title") or "", p.get("metadata"))
+        show_quality = bool(self.settings.get("show_quality", True))
+        quality = (media.quality_badge(p.get("track-list"))
+                   if running and not idle and show_quality else "")
+        qpos = p.get("playlist-pos")
+        n = len(self._queue_entries())
+        index_txt = f"{qpos + 1}/{n}" if n and isinstance(qpos, int) and qpos >= 0 else ""
+        meta = " · ".join(x for x in (album, quality, index_txt) if x)
+        return {
+            "cover": self._cover,
+            "cover_style": self.settings.get("cover", "halfblock"),
+            "cover_align": self.settings.get("cover_align", "center"),
+            "disc_angle": self._disc_angle,
+            "title": title,
+            "artist": artist,
+            "meta": meta,
+            "pos": pos,
+            "dur": dur,
+            "lyric_pos": self._lyric_position(pos),
+            "lyrics": self._lyrics,
+        }
+
+    def _lyric_position(self, pos):
+        """Позиция для подсветки строки: time-pos mpv опережает то, что слышно (буфер звука, Bluetooth, Android)."""
+        if not isinstance(pos, (int, float)):
+            return pos
+        try:
+            delay = int(self.settings.get("lyrics_delay", 0))
+        except (TypeError, ValueError):
+            delay = 0
+        return max(0.0, pos - delay / 1000.0)
+
+    async def seek_fraction(self, fraction: float) -> None:
+        await self._cmd("seek", fraction * 100, "absolute-percent", quiet=True)
 
     def _set_icon(self, wid: str, name: str, size: str, state: str = "normal") -> None:
         """Ставит иконку на кнопку, только если она реально изменилась."""
@@ -573,10 +920,14 @@ class FiptApp(App):
         qpos = p.get("playlist-pos")
         n = len(self._queue_entries())
         index_txt = f"{qpos + 1}/{n}" if n and isinstance(qpos, int) and qpos >= 0 else ""
+        show_quality = bool(self.settings.get("show_quality", True))
+        quality = (media.quality_badge(p.get("track-list"))
+                   if playing_now and show_quality else "")
+        sub_line = " · ".join(x for x in (album, quality) if x)
 
         # ── классическая раскладка ──
         self.query_one("#now_title", Label).update(Text(head))
-        self.query_one("#now_sub", Label).update(Text(album))
+        self.query_one("#now_sub", Label).update(Text(sub_line))
         self.query_one("#seek", SeekBar).set_progress(pos, dur)
         if running:
             parts = [
@@ -587,6 +938,8 @@ class FiptApp(App):
             ]
             if self._shuffled:
                 parts.append("⇄ " + self._t("shuffle_on"))
+            if quality:
+                parts.append(quality)
             if index_txt:
                 parts.append(index_txt)
             classic_status = "  │  ".join(parts)
@@ -596,7 +949,8 @@ class FiptApp(App):
 
         # ── мобильная раскладка ──
         self.query_one("#m_title", Label).update(Text(main))
-        self.query_one("#m_artist", Label).update(Text(artist or album))
+        artist_line = " · ".join(x for x in (artist or album, quality) if x)
+        self.query_one("#m_artist", Label).update(Text(artist_line))
         self.query_one("#m_seek", SeekBar).set_progress(pos, dur)
         have_time = isinstance(pos, (int, float)) and isinstance(dur, (int, float))
         self.query_one("#m_pos", Label).update(Text(media.format_time(pos) if have_time else "0:00"))
@@ -610,6 +964,11 @@ class FiptApp(App):
         if index_txt:
             m_parts.append(index_txt)
         self.query_one("#m_status", Label).update(Text("  ·  ".join(m_parts)))
+
+        # обложка и текст грузятся в фоне и только для играющего локального трека
+        path = self._current_path() if playing_now else ""
+        self._kick_cover(path)
+        self._kick_lyrics(path, p)          # вращение диска идёт в отдельном частом тике
 
         # ── иконки классической панели ──
         toggle_icon = "pause" if playing_now and not paused else "play"
@@ -704,7 +1063,14 @@ class FiptApp(App):
     def _on_xf86_error(self, message: str) -> None:
         try:
             self.call_from_thread(self._log_external_message, message)
-        except Exception:
+        except RuntimeError:
+            # Textual не даёт call_from_thread из потока самого приложения: так приходит ответ
+            # на включение переключателя в настройках. Показываем сообщение сразу.
+            try:
+                self._log_external_message(message)
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001
             pass
 
     def _log_external_message(self, message: str) -> None:
@@ -750,7 +1116,9 @@ class FiptApp(App):
             pass
 
     def mpris_view(self) -> PlayerView:
-        return PlayerView.from_props(self.player.props, self._queue_entries(), self._shuffled, self.player.running)
+        view = PlayerView.from_props(self.player.props, self._queue_entries(), self._shuffled, self.player.running)
+        view.art_url = self._mpris_cover_uri()
+        return view
 
     async def mpris_play(self) -> None:
         view = self.mpris_view()
@@ -877,6 +1245,12 @@ class FiptApp(App):
 
     def action_cycle_layout(self) -> None:
         self.apply_changes({"layout": "classic" if self.settings.get("layout", "mobile") == "mobile" else "mobile"})
+
+    def action_zen(self) -> None:
+        """Полноэкранный Zen-режим: обложка, трек и текст."""
+        if len(self.screen_stack) > 1:
+            return
+        self.push_screen(ZenScreen(self.lang))
 
     async def on_icon_button_pressed(self, event: IconButton.Pressed) -> None:
         event.stop()
@@ -1094,9 +1468,25 @@ class FiptApp(App):
             self.apply_theme(self.settings["theme"])
         if self.lang != old["language"] or "keybindings" in changes:
             self._rebuild_bindings()
+        if {"cover", "cover_names"} & set(changes):
+            self._cover_path = ""
+            self._cover_dirty = True
+        if {"cover", "disc_rotate", "disc_fps"} & set(changes):
+            self._disc_angle = 0.0
+            self._disc_frame_time = 0.0
+        if {"cover_align", "cover_rows", "show_quality"} & set(changes):
+            self._cover_dirty = True
+        if "mpris_art" in changes:
+            self._mpris_art_key = ""
+        if "adaptive_theme" in changes:
+            self._accent_key = ""
+        if "lyrics_online" in changes:
+            self._lyrics_sig = None
         self._apply_ui_settings()
+        self._apply_accent()
         self._refresh_static_labels()
         self._queue_dirty = True
+        self._view_dirty = True
         changed = {k for k in changes if self.settings.get(k) != old.get(k)}
         if changed:
             self.run_worker(self._apply_runtime(changed), exclusive=False)
@@ -1108,6 +1498,8 @@ class FiptApp(App):
             self._log("log_restarting")
             await self._restart_player()
             return
+        if "volume" in changed:
+            await self._cmd("set_property", "volume", self.settings["volume"], quiet=True)
         if "video" in changed:
             await self._cmd("set_property", "vid", "no" if self.settings["video"] == "off" else "auto", quiet=True)
         if "xf86_media_keys" in changed:
@@ -1120,6 +1512,8 @@ class FiptApp(App):
                 await self._start_mpris(quiet=False)
             else:
                 await self._mpris.stop()
+        if "mpris_art" in changed:
+            self._mpris.schedule_flush()
         if "replaygain" in changed:
             await self._cmd("set_property", "replaygain", self.settings["replaygain"], quiet=True)
 
@@ -1232,6 +1626,23 @@ class FiptApp(App):
             self.action_play_terminal()
         elif bid == "settings_btn":
             self.action_settings()
+
+    def _autosave(self) -> None:
+        """Периодически пишет очередь и громкость, но только если что-то изменилось."""
+        if self._quitting or not self.player.running:
+            return
+        p = self.player.props
+        files = [str(e["filename"]) for e in self._queue_entries() if e.get("filename")]
+        if not files:
+            return      # пустую очередь пишет только выход: иначе сбой старта затёр бы сохранённую
+        pos = p.get("playlist-pos")
+        vol = p.get("volume")
+        sig = (tuple(files), pos if isinstance(pos, int) else None,
+               int(round(vol)) if isinstance(vol, (int, float)) else None)
+        if sig == self._saved_sig:
+            return
+        self._saved_sig = sig
+        self._save_state()
 
     def _save_state(self) -> None:
         p = self.player.props

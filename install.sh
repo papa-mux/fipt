@@ -3,18 +3,22 @@
 #   Linux (десктоп): sudo bash install.sh
 #   Termux:          bash install.sh          (root не нужен)
 #   Удаление:        sudo bash install.sh --uninstall
+#   Без байткода:    sudo bash install.sh --no-compile
 
 APP="fipt"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LANG_CODE=""
 UNINSTALL=0
+COMPILE=1                  # предкомпиляция .pyc: --no-compile отключает
 
 # --- Аргументы ---
 while [ $# -gt 0 ]; do
     case "$1" in
-        --lang)      LANG_CODE="$2"; shift 2 ;;
-        --uninstall) UNINSTALL=1; shift ;;
-        *) echo "Usage: bash install.sh [--lang en|ru|ua] [--uninstall]"; exit 1 ;;
+        --lang)        LANG_CODE="$2"; shift 2 ;;
+        --uninstall)   UNINSTALL=1; shift ;;
+        --no-compile)  COMPILE=0; shift ;;
+        --compile)     COMPILE=1; shift ;;
+        *) echo "Usage: bash install.sh [--lang en|ru|ua] [--uninstall] [--no-compile]"; exit 1 ;;
     esac
 done
 
@@ -84,6 +88,7 @@ cleanup_legacy() {
 if [ "$UNINSTALL" -eq 1 ]; then
     cleanup_legacy
     rm -f "$BIN_DIR/$APP"
+    rm -f "$BIN_DIR/fif"
     rm -rf "$SHARE_DIR"
     say "Removed: $BIN_DIR/$APP and $SHARE_DIR" \
         "Удалено: $BIN_DIR/$APP и $SHARE_DIR" \
@@ -139,12 +144,27 @@ mkdir -p "$BIN_DIR" || { echo "Error: cannot create $BIN_DIR"; exit 1; }
 if [ "$SRC" != "$SHARE_DIR" ]; then
     rm -rf "$SHARE_DIR"        # старая копия удаляется целиком, чтобы не оставались устаревшие модули
     mkdir -p "$SHARE_DIR" || { echo "Error: cannot create $SHARE_DIR"; exit 1; }
-    for item in "$APP" fiptui locales themes data LICENSE README.md README_RU.md README_UA.md; do
+    for item in "$APP" fif fiptui locales themes data LICENSE README.md README_RU.md README_UA.md; do
         [ -e "$SRC/$item" ] && cp -R "$SRC/$item" "$SHARE_DIR/"
     done
     find "$SHARE_DIR" -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null
 fi
 chmod -R a+rX "$SHARE_DIR"     # читать и запускать должен любой пользователь, а не только тот, кто ставил
+
+# Байткод компилируем сразу. При установке от root каталог принадлежит root, и Python
+# не сможет записать .pyc сам — тогда каждый запуск компилирует модули заново (на этом
+# проекте это ~50 мс из старта). Ошибку компиляции не считаем поводом падать.
+if [ "$COMPILE" = 1 ] && command -v python3 >/dev/null 2>&1; then
+    say "Precompiling Python bytecode..." \
+        "Компиляция байткода Python..." \
+        "Компіляція байткоду Python..."
+    python3 -m compileall -q "$SHARE_DIR/fiptui" "$SHARE_DIR/$APP" >/dev/null 2>&1 || true
+    [ -f "$SHARE_DIR/fif" ] && { python3 -m compileall -q "$SHARE_DIR/fif" >/dev/null 2>&1 || true; }
+elif [ "$COMPILE" = 0 ]; then
+    say "Bytecode precompilation skipped (--no-compile)." \
+        "Предкомпиляция байткода пропущена (--no-compile)." \
+        "Передкомпіляцію байткоду пропущено (--no-compile)."
+fi
 
 if [ ! -f "$SHARE_DIR/$APP" ]; then
     say "Error: $APP was not copied!" "Ошибка: $APP не скопирован!" "Помилка: $APP не скопійовано!"
@@ -155,6 +175,8 @@ chmod +x "$SHARE_DIR/$APP"
 # --- Команда fipt: ссылка на сам лаунчер (никаких оберток) ---
 say "Creating command $APP..." "Создание команды $APP..." "Створення команди $APP..."
 ln -sf "$SHARE_DIR/$APP" "$BIN_DIR/$APP" || { echo "Error: cannot create $BIN_DIR/$APP"; exit 1; }
+[ -f "$SHARE_DIR/fif" ] && chmod +x "$SHARE_DIR/fif" && \
+    ln -sf "$SHARE_DIR/fif" "$BIN_DIR/fif" 2>/dev/null
 
 # --- Язык интерфейса по умолчанию (существующие настройки не трогаем) ---
 # Под sudo $HOME указывает на root, поэтому берём домашнюю папку того, кто вызвал sudo.

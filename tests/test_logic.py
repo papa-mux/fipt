@@ -110,7 +110,8 @@ class MediaTests(unittest.TestCase):
 class SettingsTests(unittest.TestCase):
     def test_defaults_complete(self):
         d = settings.default_settings()
-        for key in ("language", "theme", "mpv_path", "video", "volume", "music_dir", "play_folder", "remember_queue"):
+        for key in ("language", "theme", "mpv_path", "video", "volume", "music_dir", "play_folder", "remember_queue",
+                    "mpris_art", "disc_rotate", "adaptive_theme"):
             self.assertIn(key, d)
 
     def test_sanitize_clamps_and_types(self):
@@ -316,7 +317,7 @@ class LocaleTests(unittest.TestCase):
         for k in themes.COLOR_KEYS:
             self.assertIn(f"theme_color_{k}", en)
         for k in ("titles_from_tags", "play_folder", "ytdl", "remember_queue", "remember_volume", "show_log", "volume", "seek_step",
-                  "volume_step", "mpv_path", "mpv_args", "music_dir"):
+                  "volume_step", "mpv_path", "mpv_args", "music_dir", "mpris_art", "disc_rotate", "adaptive_theme"):
             self.assertIn(f"set_{k}", en)
 
     def test_no_markup_hazard_in_label_texts(self):

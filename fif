@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""fif — fuck it fetch.
+
+Маленькая системная сводка в стиле fipt: система, терминал, железо,
+Python/Textual/mpv, настройки fipt и текущий трек из очереди.
+Только стандартная библиотека, без зависимостей и сетевых запросов.
+
+    ./fif              цветной вывод (если терминал это умеет)
+    ./fif --plain      без ANSI-цветов
+    ./fif --logo-only  только логотип
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.metadata
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+LOGO = (
+    "  ███████╗ ██╗ ███████╗ ",
+    "  ██╔════╝ ██║ ██╔════╝ ",
+    "  █████╗   ██║ █████╗   ",
+    "  ██╔══╝   ██║ ██╔══╝   ",
+    "  ██║      ██║ ██║      ",
+    "  ╚═╝      ╚═╝ ╚═╝      ",
+)
+TAGLINE = "  fuck it fetch"
+
+# Палитра fipt-dark-green — чтобы fetch выглядел как плеер.
+PRIMARY = "#4ade80"
+SECONDARY = "#34d399"
+ACCENT = "#22c55e"
+FOREGROUND = "#e2ece9"
+MUTED = "#7f8c88"
+WARNING = "#eab308"
+ERROR = "#ef4444"
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+# ───────────────────────── цвет ─────────────────────────
+def _hex_rgb(value: str) -> tuple[int, int, int]:
+    value = value.lstrip("#")
+    return int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
+
+
+def _blend(first: str, second: str, t: float) -> str:
+    a, b = _hex_rgb(first), _hex_rgb(second)
+    return "#" + "".join(f"{round(a[i] + (b[i] - a[i]) * t):02x}" for i in range(3))
+
+
+class Palette:
+    def __init__(self, enabled: bool) -> None:
+        self.enabled = enabled
+
+    def paint(self, text: str, color: str, bold: bool = False) -> str:
+        if not self.enabled or not color:
+            return text
+        r, g, b = _hex_rgb(color)
+        head = "1;" if bold else ""
+        return f"\x1b[{head}38;2;{r};{g};{b}m{text}\x1b[0m"
+
+
+def _color_enabled(args: argparse.Namespace) -> bool:
+    if args.plain or os.environ.get("NO_COLOR"):
+        return False
+    if args.color:
+        return True
+    return bool(getattr(sys.stdout, "isatty", lambda: False)())
+
+
+# ───────────────────────── сведения о системе ─────────────────────────
+def _read(path: str) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _run(argv: list[str], timeout: float = 1.0) -> str:
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                              errors="replace", check=False)
+        return (done.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+
+
+def _getprop(key: str) -> str:
+    return _run(["getprop", key], timeout=0.5)
+
+
+def _os_name() -> str:
+    termux = os.environ.get("TERMUX_VERSION") or os.environ.get("TERMUX_APP_PID") \
+        or ("com.termux" in os.environ.get("PREFIX", ""))
+    if termux:
+        android = _getprop("ro.build.version.release") or platform.release()
+        version = os.environ.get("TERMUX_VERSION", "")
+        return f"Android {android}" + (f" · Termux {version}" if version else " · Termux")
+    fields: dict[str, str] = {}
+    for line in _read("/etc/os-release").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            fields[key] = value.strip().strip('"')
+    return fields.get("PRETTY_NAME") or fields.get("NAME") or platform.system() or "Unknown"
+
+
+def _kernel() -> str:
+    try:
+        return os.uname().release or platform.release() or "?"
+    except AttributeError:
+        return platform.release() or "?"
+
+
+def _uptime() -> str:
+    raw = _read("/proc/uptime").split()
+    try:
+        seconds = int(float(raw[0]))
+    except (IndexError, ValueError):
+        # Android/Termux может не отдавать /proc/uptime обычному пользователю.
+        pretty = _run(["uptime", "-p"], timeout=1.0)
+        if pretty:
+            return re.sub(r"^up\s+", "", pretty, flags=re.I)
+        plain = _run(["uptime"], timeout=1.0)
+        match = re.search(r"\bup\s+([^,]+(?:,\s*\d+\s+min)?)", plain, re.I)
+        if match:
+            return match.group(1).strip()
+        return "?"
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours or days:
+        parts.append(f"{hours}h")
+    parts.append(f"{minutes}m")
+    return " ".join(parts)
+
+
+def _shell() -> str:
+    shell = os.environ.get("SHELL") or _run(["getent", "passwd", os.environ.get("USER", "")]).split(":")[-1]
+    return Path(shell).name if shell else "?"
+
+
+def _terminal() -> str:
+    program = os.environ.get("TERM_PROGRAM", "")
+    version = os.environ.get("TERM_PROGRAM_VERSION", "")
+    if os.environ.get("KITTY_WINDOW_ID"):
+        program = program or "kitty"
+    term = os.environ.get("TERM", "")
+    if program:
+        return f"{program} {version}".strip()
+    return term or "?"
+
+
+def _desktop() -> str:
+    value = os.environ.get("XDG_CURRENT_DESKTOP") or os.environ.get("DESKTOP_SESSION")
+    if value:
+        return value
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return f"Wayland ({os.environ['WAYLAND_DISPLAY']})"
+    if os.environ.get("DISPLAY"):
+        return f"X11 ({os.environ['DISPLAY']})"
+    return "headless"
+
+
+def _cpu() -> str:
+    wanted = ("model name", "Hardware", "Processor", "cpu model", "Processor Name")
+    for line in _read("/proc/cpuinfo").splitlines():
+        key, sep, value = line.partition(":")
+        if sep and key.strip() in wanted and value.strip():
+            value = " ".join(value.split())
+            return value if len(value) <= 52 else value[:49] + "…"
+    return platform.processor() or platform.machine() or "?"
+
+
+def _human(size: float) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024 or unit == "TiB":
+            return f"{size:.0f} {unit}" if unit in ("B", "KiB") else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TiB"
+
+
+def _memory() -> str:
+    values: dict[str, int] = {}
+    for line in _read("/proc/meminfo").splitlines():
+        key, sep, value = line.partition(":")
+        if sep:
+            try:
+                values[key.strip()] = int(value.split()[0]) * 1024
+            except (IndexError, ValueError):
+                pass
+    total = values.get("MemTotal", 0)
+    available = values.get("MemAvailable", values.get("MemFree", 0))
+    if not total:
+        return "?"
+    return f"{_human(total - available)} / {_human(total)}"
+
+
+def _disk() -> str:
+    try:
+        usage = shutil.disk_usage(Path.home())
+    except OSError:
+        return "?"
+    return f"{_human(usage.used)} / {_human(usage.total)}"
+
+
+def _package_version(name: str) -> str:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return ""
+
+
+def _fipt_settings() -> dict:
+    try:
+        from fiptui import paths
+        return json.loads(Path(paths.SETTINGS_PATH).read_text(encoding="utf-8", errors="replace"))
+    except Exception:  # noqa: BLE001 — битые/чужие настройки не должны ломать fetch
+        return {}
+
+
+def _queue_line() -> str:
+    try:
+        from fiptui import paths
+        data = json.loads(Path(paths.QUEUE_PATH).read_text(encoding="utf-8", errors="replace"))
+        files = data.get("files") if isinstance(data, dict) else None
+        index = data.get("index") if isinstance(data, dict) else None
+        if not isinstance(files, list) or not files:
+            return ""
+        if not isinstance(index, int) or not 0 <= index < len(files):
+            return f"{len(files)} tracks"
+        name = Path(str(files[index])).name
+        if len(name) > 46:
+            name = name[:43] + "…"
+        return f"{index + 1}/{len(files)} · {name}"
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _mpv_version(settings: dict) -> str:
+    mpv = str(settings.get("mpv_path") or "mpv")
+    line = _run([mpv, "--version"], timeout=1.5).splitlines()
+    if not line:
+        return ""
+    parts = line[0].split()
+    if parts and parts[0].lower() == "mpv":
+        parts = parts[1:]
+    return parts[0] if parts else ""
+
+
+def _fipt_version() -> str:
+    try:
+        from fiptui import __version__
+        return str(__version__)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+# ───────────────────────── сборка вывода ─────────────────────────
+def _fields(args: argparse.Namespace) -> list[tuple[str, str]]:
+    settings = _fipt_settings()
+    py = platform.python_version()
+    textual = _package_version("textual")
+    mpv = _mpv_version(settings)
+    fipt = _fipt_version()
+    kernel = _kernel()
+    if len(kernel) > 48:
+        kernel = kernel[:45] + "…"
+
+    fields = [
+        ("OS", _os_name()),
+        ("Kernel", f"{kernel} · {platform.machine() or '?'}"),
+        ("Uptime", _uptime()),
+        ("Shell", _shell()),
+        ("Terminal", _terminal()),
+        ("Desktop", _desktop()),
+        ("CPU", _cpu()),
+        ("Memory", _memory()),
+        ("Disk", _disk()),
+        ("Python", f"{py} · Textual {textual or '?'}"),
+    ]
+    if mpv or fipt:
+        fields.append(("Player", f"mpv {mpv or '?'} · fipt {fipt or '?'}"))
+    theme = settings.get("theme")
+    if theme:
+        cover = settings.get("cover")
+        layout = settings.get("layout")
+        extra = " · ".join(x for x in (f"theme {theme}", f"cover {cover}" if cover else "",
+                                       layout) if x)
+        fields.append(("fipt", extra))
+    queue = _queue_line()
+    if queue:
+        fields.append(("Queue", queue))
+    return fields
+
+
+def _render(args: argparse.Namespace) -> int:
+    color = _color_enabled(args)
+    palette = Palette(color)
+    logo = [
+        palette.paint(line, _blend(PRIMARY, ACCENT, i / max(1, len(LOGO) - 1)))
+        for i, line in enumerate(LOGO)
+    ]
+    logo.append(palette.paint(TAGLINE, MUTED))
+
+    if args.logo_only:
+        print("\n".join(logo))
+        return 0
+
+    user = os.environ.get("USER") or os.environ.get("LOGNAME") or "user"
+    host = socket.gethostname() or "localhost"
+    title = palette.paint(f"{user}@{host}", PRIMARY, bold=True)
+    line = palette.paint("─" * max(20, min(52, len(f"{user}@{host}") + 12)), SECONDARY)
+
+    fields = _fields(args)
+    label_width = max((len(name) for name, _ in fields), default=6)
+    info = [title, line]
+    for name, value in fields:
+        info.append(
+            palette.paint(f"{name:<{label_width}}", MUTED) + "  " + palette.paint(value, FOREGROUND)
+        )
+    if color:
+        info.append("")
+        dots = "  ".join(palette.paint("●", c) for c in
+                         (PRIMARY, SECONDARY, ACCENT, WARNING, ERROR, FOREGROUND, MUTED))
+        info.append(palette.paint("palette", MUTED) + "  " + dots)
+
+    logo_width = max(len(ANSI_RE.sub("", line)) for line in logo)
+    info_width = max(len(ANSI_RE.sub("", line)) for line in info)
+    terminal_width = shutil.get_terminal_size((80, 24)).columns
+    side_by_side = not args.plain and terminal_width >= logo_width + info_width + 6
+
+    if side_by_side:
+        rows = max(len(logo), len(info))
+        for index in range(rows):
+            left = logo[index] if index < len(logo) else " " * logo_width
+            right = info[index] if index < len(info) else ""
+            print(left + "  " + right)
+    else:
+        print("\n".join(logo))
+        print()
+        print("\n".join(info))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="fif",
+        description="fif (fuck it fetch) — системная сводка в стиле fipt.",
+    )
+    parser.add_argument("--plain", action="store_true", help="без цветов и боковой раскладки")
+    parser.add_argument("--color", action="store_true", help="цвета даже при выводе в pipe")
+    parser.add_argument("--logo-only", action="store_true", help="только логотип")
+    parser.add_argument("--version", action="version", version="fif 1.0")
+    args = parser.parse_args(argv)
+    try:
+        return _render(args)
+    except BrokenPipeError:
+        return 0
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

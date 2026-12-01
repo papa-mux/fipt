@@ -156,6 +156,27 @@ def now_playing_text(title: str, metadata) -> tuple[str, str]:
     return main, album
 
 
+def quality_badge(track_list) -> str:
+    """'FLAC · 44.1 kHz · 900 kbps' для выбранной звуковой дорожки (или '')."""
+    if not isinstance(track_list, list):
+        return ""
+    audio = [t for t in track_list if isinstance(t, dict) and t.get("type") == "audio"]
+    if not audio:
+        return ""
+    track = next((t for t in audio if t.get("selected")), audio[0])
+    parts: list[str] = []
+    codec = str(track.get("codec") or track.get("codec-name") or "").strip()
+    if codec:
+        parts.append(codec.upper())
+    rate = track.get("demux-samplerate") or track.get("samplerate")
+    if isinstance(rate, (int, float)) and rate > 0:
+        parts.append(f"{rate / 1000:g} kHz")
+    bitrate = track.get("demux-bitrate") or track.get("bitrate")
+    if isinstance(bitrate, (int, float)) and bitrate > 0:
+        parts.append(f"{round(bitrate / 1000)} kbps")
+    return " · ".join(parts)
+
+
 def bar_cells(width: int, position, duration) -> int:
     """Сколько клеток полосы перемотки закрашено (0..width). Для потоков без длительности — 0."""
     if width <= 0 or not isinstance(position, (int, float)) or not isinstance(duration, (int, float)):

@@ -1,0 +1,15 @@
+{
+  "name": "fipt-dark-green",
+  "dark": true,
+  "primary": "#4ade80",
+  "secondary": "#34d399",
+  "accent": "#22c55e",
+  "background": "#06090e",
+  "surface": "#0b111a",
+  "panel": "#101a24",
+  "foreground": "#e2ece9",
+  "warning": "#eab308",
+  "error": "#ef4444",
+  "success": "#10b981",
+  "editor_theme": "dracula"
+}

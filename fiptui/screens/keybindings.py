@@ -23,6 +23,7 @@ ACTIONS = [
     ("remove", "kb_act_remove"), ("move(-1)", "kb_act_move_up"),
     ("move(1)", "kb_act_move_down"), ("clear_queue", "kb_act_clear_queue"),
     ("play_terminal", "kb_act_play_terminal"), ("cycle_layout", "kb_act_cycle_layout"),
+    ("zen", "kb_act_zen"),
 ]
 assert {a for a, _ in ACTIONS} == set(KEYBINDING_DEFAULTS), "ACTIONS и KEYBINDING_DEFAULTS разошлись"
 
@@ -41,7 +42,7 @@ class KeybindingsScreen(ModalScreen):
     CSS = """
     KeybindingsScreen { align: center middle; background: rgba(0,0,0,0.65); }
     #kb_box { width: 76; max-width: 98%; height: 92%; background: $panel; border: thick $primary; padding: 1 2; }
-    #kb_scroll { height: 1fr; }
+    #kb_scroll { height: 1fr; scrollbar-size-vertical: 1; scrollbar-gutter: stable; padding-right: 1; margin-right: 1; }
     .kb_row { height: 3; }
     .kb_name { width: 2fr; content-align: left middle; }
     .kb_input { width: 1fr; }

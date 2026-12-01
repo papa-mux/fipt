@@ -14,9 +14,20 @@ _MINIMAL = {
     "icons": "braille",
     "seekbar": "line",
     "queue_border": "round",
+    "cover": "halfblock",
+    "cover_align": "center",
+    "cover_rows": 0,
+    "lyrics_delay": 300,
+    "cover_names": "",
+    "lyrics_online": False,
+    "show_quality": True,
     "show_log": False,
     "xf86_media_keys": True,
     "mpris": True,
+    "mpris_art": True,
+    "disc_rotate": False,
+    "disc_fps": 12,
+    "adaptive_theme": False,
     "keybindings": {},
 }
 
@@ -28,7 +39,7 @@ KEYBINDING_DEFAULTS = {
     "cycle_repeat": "r", "shuffle": "x", "speed(-1)": "left_square_bracket",
     "speed(1)": "right_square_bracket", "speed(0)": "backslash",
     "remove": "delete", "move(-1)": "shift+up", "move(1)": "shift+down",
-    "clear_queue": "c", "play_terminal": "v", "cycle_layout": "f3",
+    "clear_queue": "c", "play_terminal": "v", "cycle_layout": "f3", "zen": "z",
 }
 
 # Доп. клавиши действий: работают, пока действие не переназначено; после переназначения остаётся выбор пользователя.
@@ -57,6 +68,9 @@ INT_LIMITS = {
     "volume": (0, 130),
     "seek_step": (1, 120),
     "volume_step": (1, 25),
+    "cover_rows": (0, 30),
+    "disc_fps": (1, 30),
+    "lyrics_delay": (-2000, 2000),
 }
 
 CHOICES = {
@@ -67,10 +81,13 @@ CHOICES = {
     "icons": ("braille", "text"),
     "seekbar": ("line", "block", "dots", "thin"),
     "queue_border": ("round", "heavy", "double", "solid", "dashed", "none"),
+    "cover": ("halfblock", "disc", "ascii", "ascii_disc", "kitty", "kitty_disc",
+              "sixel", "sixel_disc", "auto", "off"),
+    "cover_align": ("center", "left", "right"),
 }
 
 # строки, которые могут быть пустыми
-_ALLOW_EMPTY = {"last_dir", "mpv_args"}
+_ALLOW_EMPTY = {"last_dir", "mpv_args", "cover_names"}
 
 
 def normalize_key(text: str) -> str:

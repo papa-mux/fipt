@@ -18,7 +18,7 @@ HELP = """fipt (fuck-it-player-tui) — терминальный музыкал�
   fipt song.mp3 ~/Music URL  сразу проиграть файлы / папки / ссылки
   fipt --version | --help
 
-Нужны: python3 >= 3.10, textual, mpv (в PATH или путь в настройках). Необязательно: mutagen (названия из тегов).
+Нужны: python3 >= 3.10, textual, mpv (в PATH или путь в настройках). Необязательно: mutagen (названия, обложки и текст из тегов), Pillow (картинки обложек).
 """
 
 

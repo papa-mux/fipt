@@ -32,6 +32,10 @@ class ThemeEditorScreen(ModalScreen):
     }
     #te_scroll {
         height: 1fr;
+        scrollbar-size-vertical: 1;
+        scrollbar-gutter: stable;
+        padding-right: 1;
+        margin-right: 1;
     }
     .te_label {
         margin-top: 1;
