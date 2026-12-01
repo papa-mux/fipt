@@ -14,7 +14,12 @@
 fipt (fuck-it-player-tui) is a terminal music player built on top of [mpv](https://mpv.io), with a Python [Textual](https://github.com/Textualize/textual) interface. mpv runs in the background and fipt drives it over JSON IPC: queue, seeking, volume, repeat, random order, audio tracks. Works on Linux and Termux.
 
 <p align="center">
-  <img src="photo/screenshot.jpg" alt="fipt interface" width="420">
+  <img src="photo/screenshot-mobile.jpg" alt="fipt in Termux on a phone" width="240">
+  <img src="photo/screenshot.jpg" alt="fipt in Termux X11 on a desktop" width="470">
+</p>
+<p align="center">
+  <img src="photo/screenshot-zen.jpg" alt="fipt Zen mode with a cover and synced lyrics" width="470"><br>
+  <sub>Mobile layout (Termux on a phone, Termux X11 on a desktop) and Zen mode</sub>
 </p>
 
 ## FEATURES
